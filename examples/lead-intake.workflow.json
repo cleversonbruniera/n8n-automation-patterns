@@ -1,0 +1,26 @@
+{
+  "name": "Lead intake (example)",
+  "active": false,
+  "settings": { "errorWorkflow": "REPLACE_WITH_ERROR_WORKFLOW_ID" },
+  "nodes": [
+    { "name": "Config", "type": "n8n-nodes-base.set", "position": [0, 0],
+      "parameters": { "assignments": { "assignments": [ { "name": "DRY_RUN", "value": true, "type": "boolean" } ] } } },
+    { "name": "Intake webhook", "type": "n8n-nodes-base.webhook", "position": [200, 0],
+      "parameters": { "path": "lead-intake", "httpMethod": "POST", "authentication": "headerAuth" },
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_ME", "name": "Webhook shared secret" } } },
+    { "name": "Normalize + dedupe key", "type": "n8n-nodes-base.code", "position": [400, 0],
+      "parameters": { "jsCode": "const e164 = ($json.body.phone||'').replace(/[^0-9+]/g,'');\nreturn [{ json: { ...$json.body, phone: e164, dedupeKey: `${$json.body.campaign}:${e164}` } }];" } },
+    { "name": "Already seen?", "type": "n8n-nodes-base.if", "position": [600, 0],
+      "parameters": { "conditions": { "conditions": [ { "leftValue": "={{ $json.alreadySeen }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true" } } ] } } },
+    { "name": "Write lead (skipped when DRY_RUN)", "type": "n8n-nodes-base.httpRequest", "position": [800, 0],
+      "parameters": { "method": "POST", "url": "={{ $env.CRM_BASE_URL }}/api/leads", "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}", "authentication": "genericCredentialType", "genericAuthType": "httpHeaderAuth" },
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_ME", "name": "CRM API key" } } }
+  ],
+  "connections": {
+    "Config": { "main": [[{ "node": "Intake webhook", "type": "main", "index": 0 }]] },
+    "Intake webhook": { "main": [[{ "node": "Normalize + dedupe key", "type": "main", "index": 0 }]] },
+    "Normalize + dedupe key": { "main": [[{ "node": "Already seen?", "type": "main", "index": 0 }]] },
+    "Already seen?": { "main": [[], [{ "node": "Write lead (skipped when DRY_RUN)", "type": "main", "index": 0 }]] }
+  }
+}
