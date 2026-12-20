@@ -27,7 +27,7 @@ export function lintWorkflow(wf, { name = wf?.name ?? 'workflow' } = {}) {
     for (const [path, v] of walk(node.parameters ?? {}, `${node.name}.parameters`)) {
       if (typeof v !== 'string') continue;
       if (LOOKS_LIKE_SECRET.some((re) => re.test(v))) add('error', 'hardcoded-secret', 'Value looks like a live secret. Use a credential.', path);
-      else if (SECRET_KEY.test(path) && v.length > 12 && !v.startsWith('={{') && !/^\{\{/.test(v)) add('error', 'secret-shaped-parameter', 'Secret-named parameter holds a literal. Use a credential or an expression.', path);
+      else if (SECRET_KEY.test(path.slice(node.name.length)) && v.length > 12 && !v.startsWith('={{') && !/^\{\{/.test(v)) add('error', 'secret-shaped-parameter', 'Secret-named parameter holds a literal. Use a credential or an expression.', path);
       if (PHONE.test(v.replace(/[\s()-]/g, '')) && !v.startsWith('={{')) add('warn', 'literal-phone-number', 'Literal phone number in a workflow; use a variable or a data table.', path);
     }
     // 2. A credentials block should reference an id, not embed a value.
@@ -38,7 +38,7 @@ export function lintWorkflow(wf, { name = wf?.name ?? 'workflow' } = {}) {
   }
 
   // 3. Webhooks must authenticate.
-  for (const n of nodes.filter((n) => /webhook$/i.test(n.type ?? ''))) {
+  for (const n of nodes.filter((n) => /(^|\.)webhook$/i.test(n.type ?? ''))) {
     const auth = n.parameters?.authentication;
     if (!auth || auth === 'none') add('error', 'unauthenticated-webhook', 'Webhook has no authentication. Anyone can call it.', n.name);
   }

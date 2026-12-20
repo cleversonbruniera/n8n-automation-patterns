@@ -1,0 +1,849 @@
+{
+  "name": "WhatsApp send - human-approved drafts only, with safety gates",
+  "nodes": [
+    {
+      "id": "s01",
+      "name": "Webhook (header token)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wa-approved-send-CHANGE-ME",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "00000000-0000-0000-0000-000000000002",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "x-wa-token header"
+        }
+      }
+    },
+    {
+      "id": "s02",
+      "name": "Validate params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Input is { draft_id, confirm, owner_override }. Never raw text: the text is read from wa_outbox,\n// where a human already reviewed it. The caller can only point at an approved draft.\nconst b = $input.first().json.body || {};\nconst id = String(b.draft_id || '').trim();\nconst isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);\nconst confirm = b.confirm === true || b.confirm === 'true';\nconst override = b.owner_override === true || b.owner_override === 'true';\nlet reason = null;\nif (!isUuid) reason = 'invalid_draft_id';\nelse if (!confirm) reason = 'confirm_required';\nreturn [{ json: { draft_id: id, owner_override: override, status: reason ? 'refused' : 'ok', block_reason: reason } }];"
+      }
+    },
+    {
+      "id": "s03",
+      "name": "Params ok?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status === 'ok' }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "s04",
+      "name": "Atomic claim (kill switch + 30 min TTL)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- One statement, three outcomes. Only one execution can move a draft from 'draft' to 'sending'.\nWITH sw AS (SELECT coalesce((SELECT enabled FROM public.wa_send_switch WHERE id = 1), false) AS enabled),\nexp AS (UPDATE public.wa_outbox SET status = 'expired' WHERE draft_id = $1::uuid AND status = 'draft' AND created_at <= now() - interval '30 minutes' RETURNING draft_id),\nblk AS (UPDATE public.wa_outbox SET status = 'blocked', block_reason = 'disabled' WHERE draft_id = $1::uuid AND status = 'draft' AND created_at > now() - interval '30 minutes' AND NOT (SELECT enabled FROM sw) RETURNING draft_id),\ncl AS (UPDATE public.wa_outbox SET status = 'sending', owner_override = (owner_override OR $2::boolean) WHERE draft_id = $1::uuid AND status = 'draft' AND created_at > now() - interval '30 minutes' AND (SELECT enabled FROM sw) RETURNING draft_id)\nSELECT $1::text AS draft_id,\n  CASE WHEN EXISTS (SELECT 1 FROM cl) THEN 'claimed' WHEN EXISTS (SELECT 1 FROM blk) THEN 'blocked' WHEN EXISTS (SELECT 1 FROM exp) THEN 'expired' ELSE 'refused' END AS status,\n  CASE WHEN EXISTS (SELECT 1 FROM cl) THEN NULL WHEN EXISTS (SELECT 1 FROM blk) THEN 'disabled' WHEN EXISTS (SELECT 1 FROM exp) THEN 'expired' ELSE 'not_a_pending_draft' END AS block_reason;",
+        "options": {
+          "queryReplacement": "={{ [ $json.draft_id, $json.owner_override ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_ME",
+          "name": "Postgres (outbox role, least privilege)"
+        }
+      }
+    },
+    {
+      "id": "s05",
+      "name": "Claimed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status === 'claimed' }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "s06",
+      "name": "Safety gates",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1100,
+        -200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Safety gates. Any hit marks the draft 'blocked' with a reason; nothing is sent.\nWITH cfg AS (SELECT * FROM public.wa_provider_config WHERE provider = 'openwa'),\nd AS (\n  SELECT o.*, ARRAY[o.to_number || '@s.whatsapp.net', coalesce(o.chat_jid, o.to_number || '@s.whatsapp.net')] AS jids\n  FROM public.wa_outbox o WHERE o.draft_id = $1::uuid AND o.status = 'sending'),\nf AS (\n  SELECT d.*,\n    encode(sha256(convert_to(d.to_number || '|' || coalesce(d.chat_jid, '') || '|' || d.text_body ||\n      CASE WHEN d.media_sha256 IS NULL THEN '' ELSE '|' || d.media_sha256 || '|' || coalesce(d.media_mime, '') || '|' || coalesce(d.media_filename, '') END, 'UTF8')), 'hex') AS hash_now,\n    CASE WHEN d.media_b64 IS NULL THEN NULL ELSE encode(sha256(decode(d.media_b64, 'base64')), 'hex') END AS media_sha_now,\n    coalesce(d.to_number = (SELECT owner_number FROM cfg), false) AS is_owner,\n    (d.to_number = ANY (coalesce((SELECT allowlist FROM cfg), '{}'::text[]))) AS allowlisted,\n    (SELECT count(*) FROM cfg) AS cfg_rows,\n    (SELECT extract(epoch FROM now() - max(m.msg_ts)) / 60 FROM public.wa_message m WHERE m.is_from_me AND m.chat_jid = ANY (d.jids) AND m.msg_ts > now() - interval '2 hours') AS owner_mins,\n    (SELECT count(*) FROM public.wa_outbox s WHERE s.status = 'sent' AND s.sent_at > now() - interval '1 hour') AS sent_1h,\n    (SELECT count(*) FROM public.wa_outbox s WHERE s.status = 'sent' AND s.sent_at > now() - interval '24 hours') AS sent_24h,\n    (EXISTS (SELECT 1 FROM public.wa_outbox s WHERE s.to_number = d.to_number AND s.status = 'sent' AND s.text_body = d.text_body\n             AND coalesce(s.media_sha256, '') = coalesce(d.media_sha256, '') AND s.sent_at > now() - interval '14 days')\n     OR (d.media_sha256 IS NULL AND EXISTS (SELECT 1 FROM public.wa_message m WHERE m.is_from_me AND m.chat_jid = ANY (d.jids) AND m.body = d.text_body AND m.msg_ts > now() - interval '14 days'))) AS is_repeat\n  FROM d),\nr AS (\n  SELECT f.draft_id::text AS draft_id, f.to_number, f.to_name, f.text_body, f.owner_mins, f.sent_1h, f.sent_24h,\n    coalesce(f.provider, 'stevo') AS provider, f.media_b64, f.media_mime, f.media_filename,\n    (SELECT base_url FROM cfg) AS base_url, (SELECT session_id FROM cfg) AS session_id,\n    CASE\n      WHEN f.hash_now <> f.content_hash THEN 'hash_mismatch'\n      WHEN f.media_b64 IS NOT NULL AND f.media_sha_now IS DISTINCT FROM f.media_sha256 THEN 'media_hash_mismatch'\n      WHEN f.media_b64 IS NULL AND f.media_sha256 IS NOT NULL THEN 'media_missing'\n      WHEN f.media_b64 IS NOT NULL AND coalesce(f.media_mime, '') NOT IN ('application/pdf', 'image/png', 'image/jpeg') THEN 'media_type'\n      WHEN f.media_b64 IS NOT NULL AND coalesce(f.provider, 'stevo') <> 'openwa' THEN 'media_needs_openwa'\n      WHEN f.to_number ~ '@(g\\.us|newsletter)$' OR coalesce(f.chat_jid, '') ~ '@(g\\.us|newsletter)$' THEN 'group_or_newsletter'\n      WHEN f.to_number !~ '^[0-9]{8,15}$' THEN 'invalid_number'\n      WHEN f.provider = 'openwa' AND f.cfg_rows = 0 THEN 'provider_config_missing'\n      WHEN f.provider = 'openwa' AND NOT f.allowlisted THEN 'not_allowlisted'\n      WHEN position(U&'\\2014' IN f.text_body) > 0 THEN 'em_dash'\n      WHEN f.is_repeat THEN 'repeat'\n      WHEN NOT f.is_owner AND f.owner_mins IS NOT NULL AND f.owner_mins < 20 THEN 'owner_active'\n      WHEN NOT f.is_owner AND f.owner_mins IS NOT NULL AND f.owner_mins < 60 AND NOT f.owner_override THEN 'owner_active_needs_override'\n      WHEN f.sent_1h >= 10 OR f.sent_24h >= 40 THEN 'rate_limit'\n      ELSE NULL END AS block_reason\n  FROM f),\nu AS (UPDATE public.wa_outbox o SET status = 'blocked', block_reason = r.block_reason FROM r WHERE o.draft_id = r.draft_id::uuid AND r.block_reason IS NOT NULL RETURNING o.draft_id)\nSELECT r.*, CASE WHEN r.block_reason IS NULL THEN 'ok' ELSE 'blocked' END AS status, (SELECT count(*) FROM u) AS blocked_rows FROM r;",
+        "options": {
+          "queryReplacement": "={{ [ $json.draft_id ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_ME",
+          "name": "Postgres (outbox role, least privilege)"
+        }
+      }
+    },
+    {
+      "id": "s07",
+      "name": "Gates passed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        -200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status === 'ok' }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c8",
+      "name": "Provider?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1430,
+        -200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.provider === 'openwa' }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "s08",
+      "name": "Stevo session health",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        -300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://YOUR-STEVO-HOST/instance/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Stevo API key"
+        }
+      }
+    },
+    {
+      "id": "s09",
+      "name": "Logged in?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        -300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ !!($json.data && $json.data.LoggedIn === true) }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "s10",
+      "name": "Stevo send",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        -400
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR-STEVO-HOST/send/text",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ number: $('Safety gates').first().json.to_number, text: $('Safety gates').first().json.text_body }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Stevo API key"
+        }
+      }
+    },
+    {
+      "id": "s11",
+      "name": "Parse Stevo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -400
+      ],
+      "parameters": {
+        "jsCode": "// Success = HTTP 200 + a provider message id. Anything else is logged as failed. No automatic retry:\n// a retried WhatsApp send can deliver twice, so a human decides after reading the logged reason.\nconst r = $input.first().json || {};\nconst d = $('Safety gates').first().json;\nconst code = Number(r.statusCode || (r.error && (r.error.httpCode || r.error.status)) || 0) || null;\nconst bodyStr = JSON.stringify(r.body !== undefined ? r.body : (r.error || r));\nconst m = bodyStr.match(/3EB0[0-9A-Fa-f]+/);\nconst ok = code === 200 && !!m;\nreturn [{ json: {\n  draft_id: d.draft_id, to_name: d.to_name, to_number: d.to_number, text_body: d.text_body,\n  status: ok ? 'sent' : 'failed', http_status: code, provider_msg_id: m ? m[0] : null,\n  provider_response: bodyStr.slice(0, 500),\n  block_reason: ok ? null : (code === 500 ? 'stevo_500_possible_logout_rescan_qr' : 'stevo_error')\n} }];"
+      }
+    },
+    {
+      "id": "s12",
+      "name": "Log Stevo result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2420,
+        -400
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.wa_outbox SET status = $2, sent_at = CASE WHEN $2 = 'sent' THEN now() END, provider_http_status = $3::int, provider_msg_id = $4, provider_response = $5, block_reason = $6\nWHERE draft_id = $1::uuid AND status = 'sending'\nRETURNING draft_id::text AS draft_id, status, provider_msg_id, block_reason, to_name, to_number, text_body;",
+        "options": {
+          "queryReplacement": "={{ [ $json.draft_id, $json.status, $json.http_status, $json.provider_msg_id, $json.provider_response, $json.block_reason ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_ME",
+          "name": "Postgres (outbox role, least privilege)"
+        }
+      }
+    },
+    {
+      "id": "s13",
+      "name": "Mark session down",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1980,
+        -200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.wa_outbox SET status = 'failed', block_reason = 'session down' WHERE draft_id = $1::uuid AND status = 'sending'\nRETURNING draft_id::text AS draft_id, status, block_reason, to_name, to_number, text_body, NULL::text AS provider_msg_id;",
+        "options": {
+          "queryReplacement": "={{ [ $('Safety gates').first().json.draft_id ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_ME",
+          "name": "Postgres (outbox role, least privilege)"
+        }
+      }
+    },
+    {
+      "id": "o1",
+      "name": "OpenWA send",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1650,
+        -600
+      ],
+      "parameters": {
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "url": "={{ $json.base_url + '/sessions/' + $json.session_id + '/messages/' + ($json.media_b64 ? 'send-document' : 'send-text') }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.media_b64 ? { chatId: $json.to_number + '@c.us', base64: $json.media_b64, mimetype: $json.media_mime, filename: $json.media_filename, caption: $json.text_body } : { chatId: $json.to_number + '@c.us', text: $json.text_body }) }}",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "OpenWA send-scope key"
+        }
+      }
+    },
+    {
+      "id": "o2",
+      "name": "Parse OpenWA",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1870,
+        -600
+      ],
+      "parameters": {
+        "jsCode": "// Success = HTTP 2xx + a message id. Anything else is logged as failed. Never retried.\nconst r = $input.first().json || {};\nconst d = $('Safety gates').first().json;\nconst code = Number(r.statusCode || (r.error && (r.error.httpCode || r.error.status)) || 0) || null;\nconst body = r.body !== undefined ? r.body : (r.error || r);\nconst b = (body && typeof body === 'object') ? body : {};\nlet id = b.id || b.messageId || (b.data && (b.data.id || b.data.messageId)) || (b.message && b.message.id) || null;\nif (id && typeof id === 'object') id = id._serialized || id.id || JSON.stringify(id);\nconst ok2xx = code >= 200 && code < 300;\nconst ok = ok2xx && !!id;\nreturn [{ json: {\n  draft_id: d.draft_id, to_name: d.to_name, to_number: d.to_number, text_body: d.text_body,\n  status: ok ? 'sent' : 'failed', http_status: code, provider_msg_id: id ? String(id).slice(0, 200) : null,\n  provider_response: JSON.stringify(body).slice(0, 500),\n  block_reason: ok ? null : (ok2xx ? 'openwa_2xx_no_id_check_phone_before_retry' : ((code === 401 || code === 403) ? 'openwa_auth_or_scope' : 'openwa_error'))\n} }];"
+      }
+    },
+    {
+      "id": "o3",
+      "name": "Log OpenWA result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2090,
+        -600
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.wa_outbox SET status = $2, sent_at = CASE WHEN $2 = 'sent' THEN now() END, provider_http_status = $3::int, provider_msg_id = $4, provider_response = $5, block_reason = $6,\n  media_b64 = CASE WHEN $2 = 'sent' THEN NULL ELSE media_b64 END\nWHERE draft_id = $1::uuid AND status = 'sending'\nRETURNING draft_id::text AS draft_id, status, provider_msg_id, block_reason, to_name, to_number, text_body, media_filename;",
+        "options": {
+          "queryReplacement": "={{ [ $json.draft_id, $json.status, $json.http_status, $json.provider_msg_id, $json.provider_response, $json.block_reason ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_ME",
+          "name": "Postgres (outbox role, least privilege)"
+        }
+      }
+    },
+    {
+      "id": "s14",
+      "name": "Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2640,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: $json.status, draft_id: $json.draft_id || null, provider_msg_id: $json.provider_msg_id || null, block_reason: $json.block_reason || null }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "s15",
+      "name": "Sent or failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2860,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status === 'sent' || $json.status === 'failed' }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "s16",
+      "name": "Telegram receipt",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3080,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.telegram.org/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.ALERT_TELEGRAM_CHAT_ID, disable_web_page_preview: true, text: ($json.status === 'sent' ? 'AI assistant sent to ' : 'AI assistant FAILED to send to ') + ($json.to_name || '?') + ': ' + ($json.status === 'sent' ? String($json.text_body || '').slice(0, 120) : ('reason ' + $json.block_reason + (String($json.block_reason).includes('session') || String($json.block_reason).includes('500') ? '. Re-scan the QR code in the provider panel.' : ''))) }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "x1",
+      "name": "From MCP tool (sub-workflow)",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "draft_id",
+              "type": "string"
+            },
+            {
+              "name": "confirm",
+              "type": "boolean"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "x2",
+      "name": "Map MCP input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        110,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Sub-workflow entry (called by the MCP tool): same contract as the webhook body.\n// owner_override is never accepted from the AI side.\nconst i = $input.first().json;\nreturn [{ json: { body: { draft_id: i.draft_id, confirm: i.confirm === true || i.confirm === 'true', owner_override: false } } }];"
+      }
+    },
+    {
+      "id": "x3",
+      "name": "Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3300,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Final status for sub-workflow callers.\nconst x = $('Respond').first().json || {};\nreturn [{ json: { status: x.status, draft_id: x.draft_id || null, msg_id: x.provider_msg_id || null, block_reason: x.block_reason || null, file: x.media_filename || null } }];"
+      }
+    }
+  ],
+  "connections": {
+    "Webhook (header token)": {
+      "main": [
+        [
+          {
+            "node": "Validate params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "From MCP tool (sub-workflow)": {
+      "main": [
+        [
+          {
+            "node": "Map MCP input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map MCP input": {
+      "main": [
+        [
+          {
+            "node": "Validate params",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate params": {
+      "main": [
+        [
+          {
+            "node": "Params ok?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Params ok?": {
+      "main": [
+        [
+          {
+            "node": "Atomic claim (kill switch + 30 min TTL)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Atomic claim (kill switch + 30 min TTL)": {
+      "main": [
+        [
+          {
+            "node": "Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Safety gates",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety gates": {
+      "main": [
+        [
+          {
+            "node": "Gates passed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gates passed?": {
+      "main": [
+        [
+          {
+            "node": "Provider?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Provider?": {
+      "main": [
+        [
+          {
+            "node": "OpenWA send",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stevo session health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stevo session health": {
+      "main": [
+        [
+          {
+            "node": "Logged in?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Logged in?": {
+      "main": [
+        [
+          {
+            "node": "Stevo send",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark session down",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stevo send": {
+      "main": [
+        [
+          {
+            "node": "Parse Stevo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Stevo": {
+      "main": [
+        [
+          {
+            "node": "Log Stevo result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Stevo result": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark session down": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenWA send": {
+      "main": [
+        [
+          {
+            "node": "Parse OpenWA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse OpenWA": {
+      "main": [
+        [
+          {
+            "node": "Log OpenWA result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log OpenWA result": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond": {
+      "main": [
+        [
+          {
+            "node": "Sent or failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sent or failed?": {
+      "main": [
+        [
+          {
+            "node": "Telegram receipt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram receipt": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false,
+    "errorWorkflow": "REPLACE_WITH_01_CENTRAL_ERROR_HANDLER_ID",
+    "callerPolicy": "workflowsFromAList",
+    "callerIds": "REPLACE_WITH_MCP_WORKFLOW_ID"
+  }
+}

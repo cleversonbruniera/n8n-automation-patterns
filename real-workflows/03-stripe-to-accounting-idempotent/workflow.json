@@ -1,0 +1,1382 @@
+{
+  "name": "Stripe invoice.paid -> accounting payment (idempotent) + team note",
+  "nodes": [
+    {
+      "id": "n01",
+      "name": "Stripe webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        416
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "stripe-invoice-paid-CHANGE-ME",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "00000000-0000-0000-0000-000000000003"
+    },
+    {
+      "id": "n02",
+      "name": "Parse event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        416
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// The webhook payload is only a hint. We keep the invoice id and re-fetch the invoice from Stripe.\nconst b = ($input.first().json.body) || {};\nconst obj = (b.data && b.data.object) || {};\nconst id = String(obj.id || '');\nconst ok = b.type === 'invoice.paid' && /^in_[A-Za-z0-9]+$/.test(id);\nreturn [{ json: { ok, in_id: ok ? id : null, event_id: b.id || null, event_type: b.type || null } }];"
+      }
+    },
+    {
+      "id": "n03",
+      "name": "invoice.paid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        448,
+        416
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n04",
+      "name": "Stripe: re-fetch invoice",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        672,
+        336
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.stripe.com/v1/invoices/{{ $('Parse event').item.json.in_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "stripeApi": {
+          "id": "REPLACE_ME",
+          "name": "Stripe restricted key (invoices read)"
+        }
+      }
+    },
+    {
+      "id": "n05",
+      "name": "Validate invoice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        336
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const inv = $input.first().json || {};\nconst want = $('Parse event').first().json.in_id;\nconst day = (ts) => ts ? new Date(ts * 1000).toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }) : null;\nlet why = null;\nif (inv.error || !inv.id) why = 'stripe read failed';\nelse if (inv.id !== want) why = 'id mismatch';\nelse if (inv.status !== 'paid') why = 'status ' + inv.status;\nelse if (inv.livemode !== true) why = 'not livemode';\nelse if (String(inv.currency).toLowerCase() !== 'usd') why = 'currency ' + inv.currency;\nelse if (!(inv.amount_paid > 0)) why = 'amount_paid 0';\nconst pi = typeof inv.payment_intent === 'string' ? inv.payment_intent : (inv.payment_intent && inv.payment_intent.id) || '';\nconst paidAt = (inv.status_transitions && inv.status_transitions.paid_at) || inv.created;\nreturn [{ json: {\n  ok: !why, why,\n  in_id: want, number: inv.number || '', pi,\n  amount: Math.round(inv.amount_paid) / 100,\n  paid_date: day(paidAt),\n  invoice_date: day(inv.effective_at || inv.created),\n  due_date: day(inv.due_date) || day(paidAt),\n  email: String(inv.customer_email || '').trim().toLowerCase(),\n  name: inv.customer_name || inv.customer_email || 'Stripe customer',\n  conv_id: /^[0-9]{1,9}$/.test(String((inv.metadata && inv.metadata.chatwoot_conversation) || '')) ? Number(inv.metadata.chatwoot_conversation) : null\n} }];"
+      }
+    },
+    {
+      "id": "n06",
+      "name": "Invoice valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        336
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n07",
+      "name": "Accounting: find invoice",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        1344,
+        224
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://YOUR-BIGCAPITAL-HOST/api/sale-invoices",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "organization-id",
+              "value": "YOUR_BIGCAPITAL_ORG_ID"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "page_size",
+              "value": "5"
+            },
+            {
+              "name": "stringified_filter_roles",
+              "value": "={{ JSON.stringify([{ index: 1, fieldKey: 'reference_no', comparator: 'contain', value: $json.in_id, condition: '&&' }]) }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Bigcapital API token"
+        }
+      }
+    },
+    {
+      "id": "n08",
+      "name": "Accounting: find payment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        1568,
+        224
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://YOUR-BIGCAPITAL-HOST/api/payments-received",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "organization-id",
+              "value": "YOUR_BIGCAPITAL_ORG_ID"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "search_keyword",
+              "value": "={{ $('Validate invoice').item.json.in_id }}"
+            },
+            {
+              "name": "page_size",
+              "value": "5"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Bigcapital API token"
+        }
+      }
+    },
+    {
+      "id": "n09",
+      "name": "Decide",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        224
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Idempotency: the Stripe invoice id is the key. Stripe retries webhooks, so a replay must be a no-op.\nconst v = $('Validate invoice').first().json;\nconst arr = (r, keys) => { if (!r) return null; for (const k of keys) if (Array.isArray(r[k])) return r[k]; for (const k of Object.keys(r)) if (Array.isArray(r[k])) return r[k]; return null; };\nconst invR = $('Accounting: find invoice').first().json;\nconst payR = $('Accounting: find payment').first().json;\nconst invs = arr(invR, ['sales_invoices', 'data']);\nconst pays = arr(payR, ['payment_receives', 'payments_received', 'data']);\nif (invR && invR.error || !invs) return [{ json: { action: 'error', why: 'invoice search failed' } }];\nif (payR && payR.error || !pays) return [{ json: { action: 'error', why: 'payment search failed' } }];\nconst payHit = pays.find(p => String(p.payment_receive_no || '').includes(v.in_id) || String(p.reference_no || '').includes(v.in_id));\nif (payHit) return [{ json: { action: 'skip', why: 'payment exists', payment_id: payHit.id } }];\nconst hits = invs.filter(i => String(i.reference_no || '').includes(v.in_id));\nif (hits.length > 1) return [{ json: { action: 'error', why: 'more than one accounting invoice with this Stripe id' } }];\nif (hits.length === 1) {\n  const i = hits[0];\n  if (i.is_fully_paid) return [{ json: { action: 'skip', why: 'invoice already paid', invoice_id: i.id } }];\n  const due = Number(i.due_amount != null ? i.due_amount : i.balance);\n  if (Math.abs(due - v.amount) > 0.009) return [{ json: { action: 'error', why: 'amount mismatch: due ' + due + ' vs Stripe ' + v.amount, invoice_id: i.id } }];\n  return [{ json: { action: 'pay', invoice_id: i.id, customer_id: i.customer_id } }];\n}\nif (!v.email) return [{ json: { action: 'error', why: 'no accounting invoice and Stripe invoice has no email' } }];\nreturn [{ json: { action: 'create' } }];"
+      }
+    },
+    {
+      "id": "n10",
+      "name": "Route",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2016,
+        208
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "outputKey": "pay",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "pay"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "outputKey": "create",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "create"
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "End"
+        }
+      }
+    },
+    {
+      "id": "n11",
+      "name": "Accounting: find customer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        2240,
+        192
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://YOUR-BIGCAPITAL-HOST/api/customers",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "organization-id",
+              "value": "YOUR_BIGCAPITAL_ORG_ID"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "search_keyword",
+              "value": "={{ $('Validate invoice').item.json.email }}"
+            },
+            {
+              "name": "page_size",
+              "value": "10"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Bigcapital API token"
+        }
+      }
+    },
+    {
+      "id": "n12",
+      "name": "Pick customer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2464,
+        192
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const v = $('Validate invoice').first().json;\nconst r = $input.first().json || {};\nlet list = Array.isArray(r.customers) ? r.customers : Array.isArray(r.data) ? r.data : null;\nif (!list) for (const k of Object.keys(r)) if (Array.isArray(r[k])) { list = r[k]; break; }\nconst hits = (list || []).filter(c => String(c.email || '').trim().toLowerCase() === v.email);\nreturn [{ json: { search_ok: !!list && !r.error, found: hits.length > 0, customer_id: hits.length ? hits[0].id : null, matches: hits.length } }];"
+      }
+    },
+    {
+      "id": "n13",
+      "name": "Create customer?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2688,
+        192
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.search_ok === true && $json.found === false }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n14",
+      "name": "Accounting: create customer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        2912,
+        144
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR-BIGCAPITAL-HOST/api/customers",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "organization-id",
+              "value": "YOUR_BIGCAPITAL_ORG_ID"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ customerType: 'individual', displayName: $('Validate invoice').item.json.name, email: $('Validate invoice').item.json.email, currencyCode: 'USD' }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Bigcapital API token"
+        }
+      }
+    },
+    {
+      "id": "n15",
+      "name": "Customer resolved",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3136,
+        192
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const pick = $('Pick customer').first().json;\nlet id = pick.customer_id, why = null;\nif (!pick.search_ok) why = 'customer search failed';\nelse if (!id) {\n  let c = null; try { c = $('Accounting: create customer').first().json; } catch (e) {}\n  id = c && (c.id || (c.data && c.data.id) || (c.customer && c.customer.id));\n  if (!id) why = 'create customer failed';\n}\nreturn [{ json: { ok: !why, why, customer_id: id || null } }];"
+      }
+    },
+    {
+      "id": "n16",
+      "name": "Customer ok?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3360,
+        192
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n17",
+      "name": "Accounting: create invoice",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        3584,
+        144
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR-BIGCAPITAL-HOST/api/sale-invoices",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "organization-id",
+              "value": "YOUR_BIGCAPITAL_ORG_ID"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ customerId: $json.customer_id, invoiceDate: $('Validate invoice').item.json.invoice_date, dueDate: $('Validate invoice').item.json.due_date, referenceNo: 'Stripe ' + $('Validate invoice').item.json.number + ' (' + $('Validate invoice').item.json.in_id + ')', delivered: true, invoiceMessage: 'Created automatically from Stripe', entries: [ { index: 1, itemId: 1000, quantity: 1, rate: $('Validate invoice').item.json.amount } ] }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Bigcapital API token"
+        }
+      }
+    },
+    {
+      "id": "n18",
+      "name": "Build payment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3808,
+        48
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const v = $('Validate invoice').first().json;\nconst d = $('Decide').first().json;\nlet invoiceId = null, customerId = null, created = false, why = null;\nif (d.action === 'pay') { invoiceId = d.invoice_id; customerId = d.customer_id; }\nelse {\n  let r = null; try { r = $('Accounting: create invoice').first().json; } catch (e) {}\n  invoiceId = r && (r.id || (r.data && r.data.id) || (r.sale_invoice && r.sale_invoice.id));\n  customerId = $('Customer resolved').first().json.customer_id; created = true;\n  if (!invoiceId) why = 'create invoice failed';\n}\n// paymentReceiveNo is deterministic (STRIPE-<invoice id>), so the next replay finds it and skips.\nconst body = invoiceId ? {\n  customerId, paymentDate: v.paid_date, depositAccountId: Number($env.ACCOUNTING_DEPOSIT_ACCOUNT_ID), amount: v.amount,\n  referenceNo: ('Stripe ' + v.in_id + (v.pi ? ' / ' + v.pi : '')).slice(0, 190),\n  paymentReceiveNo: 'STRIPE-' + v.in_id,\n  statement: 'Auto-reconciled from Stripe invoice ' + v.number,\n  entries: [ { invoiceId, paymentAmount: v.amount } ]\n} : null;\nreturn [{ json: { ok: !why, why, created_invoice: created, invoice_id: invoiceId, body } }];"
+      }
+    },
+    {
+      "id": "n19",
+      "name": "Payment ready?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4032,
+        48
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n20",
+      "name": "Accounting: record payment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        4256,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR-BIGCAPITAL-HOST/api/payments-received",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "organization-id",
+              "value": "YOUR_BIGCAPITAL_ORG_ID"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Bigcapital API token"
+        }
+      }
+    },
+    {
+      "id": "n21",
+      "name": "Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4480,
+        336
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Every branch ends here with one status: ok | dup | ignored | failed (+ why).\nconst g = (n) => { try { return $(n).first().json; } catch (e) { return null; } };\nconst ev = g('Parse event') || {};\nconst v = g('Validate invoice');\nconst d = g('Decide');\nconst mp = g('Build payment');\nconst pay = g('Accounting: record payment');\nlet status = 'failed', why = null;\nif (!ev.ok) status = 'ignored';\nelse if (!v) why = 'no validation';\nelse if (!v.ok) why = v.why;\nelse if (!d) why = 'no decision';\nelse if (d.action === 'skip') status = 'dup';\nelse if (d.action === 'error') why = d.why;\nelse if (!mp) { const c = g('Customer resolved'); why = (c && c.why) || 'stopped before payment'; }\nelse if (!mp.ok) why = mp.why;\nelse if (pay && !pay.error && (pay.id || (pay.data && pay.data.id))) status = 'ok';\nelse why = 'payment failed: ' + String((pay && pay.error && (pay.error.message || pay.error)) || 'no id').slice(0, 150);\nreturn [{ json: { status, why, conv_id: v ? v.conv_id : null, in_id: ev.in_id || null, number: v ? v.number : null, amount: v ? v.amount : null, created_invoice: mp ? mp.created_invoice : false, invoice_id: mp ? mp.invoice_id : (d && d.invoice_id) || null } }];"
+      }
+    },
+    {
+      "id": "n22",
+      "name": "Failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4704,
+        336
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "failed"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n23",
+      "name": "Alert: manual action (no PII)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [
+        4928,
+        336
+      ],
+      "parameters": {
+        "chatId": "={{ $env.ALERT_TELEGRAM_CHAT_ID }}",
+        "text": "=Stripe -> accounting FAILED\ninvoice: {{ $json.number || \"-\" }} ({{ $json.in_id || \"-\" }})\namount: US$ {{ $json.amount }}\nerror: {{ String($json.why || \"\").slice(0,200) }}\nRecord the payment manually.",
+        "additionalFields": {
+          "parse_mode": "HTML"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "webhookId": "00000000-0000-0000-0000-000000000031",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_ME",
+          "name": "Telegram bot"
+        }
+      }
+    },
+    {
+      "id": "n24",
+      "name": "Paid and recorded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4928,
+        520
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "ok"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n25",
+      "name": "Conversation on invoice?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        5152,
+        520
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ !!$json.conv_id }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n26",
+      "name": "Chatwoot: find contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        5376,
+        680
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://YOUR-CHATWOOT-HOST/api/v1/accounts/YOUR_ACCOUNT_ID/contacts/search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $('Validate invoice').first().json.email || 'no-email' }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Chatwoot API token"
+        }
+      }
+    },
+    {
+      "id": "n27",
+      "name": "Chatwoot: contact conversations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        5600,
+        680
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://YOUR-CHATWOOT-HOST/api/v1/accounts/YOUR_ACCOUNT_ID/contacts/{{ ((($json.payload) || []).find(c => String(c.email || '').trim().toLowerCase() === $('Validate invoice').first().json.email && $('Validate invoice').first().json.email) || {}).id || 0 }}/conversations",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Chatwoot API token"
+        }
+      }
+    },
+    {
+      "id": "n28",
+      "name": "Pick conversation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5824,
+        520
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const r = $('Result').first().json;\nlet conv = r.conv_id || null, how = conv ? 'metadata' : null;\nif (!conv) {\n  let list = [];\n  try { list = ($('Chatwoot: contact conversations').first().json.payload) || []; } catch (e) {}\n  list = list.filter(c => c && c.id).sort((a, b) => (b.last_activity_at || 0) - (a.last_activity_at || 0));\n  if (list.length) { conv = list[0].id; how = 'contact'; }\n}\nconst content = 'Payment received via Stripe\\nAmount: US$ ' + Number(r.amount).toFixed(2) + '\\nInvoice: ' + (r.number || r.in_id) + '\\nRecorded in accounting automatically (payment STRIPE-' + r.in_id + ').\\nNothing was sent to the customer.';\nreturn [{ json: { ok: !!conv, conv_id: conv, how, content, number: r.number, in_id: r.in_id, amount: r.amount } }];"
+      }
+    },
+    {
+      "id": "n29",
+      "name": "Conversation found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        6048,
+        520
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n30",
+      "name": "Chatwoot: private note",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        6272,
+        440
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://YOUR-CHATWOOT-HOST/api/v1/accounts/YOUR_ACCOUNT_ID/conversations/{{ $json.conv_id }}/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ private: true, message_type: \"outgoing\", content: $json.content }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Chatwoot API token"
+        }
+      }
+    },
+    {
+      "id": "n31",
+      "name": "Note posted?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        6496,
+        440
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ !!$json.id && $json.private === true }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n32",
+      "name": "Alert: team not notified (no PII)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [
+        6720,
+        600
+      ],
+      "parameters": {
+        "chatId": "={{ $env.ALERT_TELEGRAM_CHAT_ID }}",
+        "text": "=Payment recorded in accounting, but the team note was not posted in Chatwoot\ninvoice: {{ $(\"Pick conversation\").first().json.number || \"-\" }} ({{ $(\"Pick conversation\").first().json.in_id || \"-\" }})\namount: US$ {{ $(\"Pick conversation\").first().json.amount }}\nTell the account manager manually.",
+        "additionalFields": {
+          "parse_mode": "HTML"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "webhookId": "00000000-0000-0000-0000-000000000032",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_ME",
+          "name": "Telegram bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Stripe webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse event": {
+      "main": [
+        [
+          {
+            "node": "invoice.paid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "invoice.paid?": {
+      "main": [
+        [
+          {
+            "node": "Stripe: re-fetch invoice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: re-fetch invoice": {
+      "main": [
+        [
+          {
+            "node": "Validate invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate invoice": {
+      "main": [
+        [
+          {
+            "node": "Invoice valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Invoice valid?": {
+      "main": [
+        [
+          {
+            "node": "Accounting: find invoice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accounting: find invoice": {
+      "main": [
+        [
+          {
+            "node": "Accounting: find payment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accounting: find payment": {
+      "main": [
+        [
+          {
+            "node": "Decide",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
+            "node": "Build payment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Accounting: find customer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accounting: find customer": {
+      "main": [
+        [
+          {
+            "node": "Pick customer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick customer": {
+      "main": [
+        [
+          {
+            "node": "Create customer?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create customer?": {
+      "main": [
+        [
+          {
+            "node": "Accounting: create customer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Customer resolved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accounting: create customer": {
+      "main": [
+        [
+          {
+            "node": "Customer resolved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Customer resolved": {
+      "main": [
+        [
+          {
+            "node": "Customer ok?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Customer ok?": {
+      "main": [
+        [
+          {
+            "node": "Accounting: create invoice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accounting: create invoice": {
+      "main": [
+        [
+          {
+            "node": "Build payment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build payment": {
+      "main": [
+        [
+          {
+            "node": "Payment ready?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payment ready?": {
+      "main": [
+        [
+          {
+            "node": "Accounting: record payment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accounting: record payment": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result": {
+      "main": [
+        [
+          {
+            "node": "Failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failed?": {
+      "main": [
+        [
+          {
+            "node": "Alert: manual action (no PII)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Paid and recorded?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Paid and recorded?": {
+      "main": [
+        [
+          {
+            "node": "Conversation on invoice?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conversation on invoice?": {
+      "main": [
+        [
+          {
+            "node": "Pick conversation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Chatwoot: find contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chatwoot: find contact": {
+      "main": [
+        [
+          {
+            "node": "Chatwoot: contact conversations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chatwoot: contact conversations": {
+      "main": [
+        [
+          {
+            "node": "Pick conversation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick conversation": {
+      "main": [
+        [
+          {
+            "node": "Conversation found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conversation found?": {
+      "main": [
+        [
+          {
+            "node": "Chatwoot: private note",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert: team not notified (no PII)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chatwoot: private note": {
+      "main": [
+        [
+          {
+            "node": "Note posted?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Note posted?": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Alert: team not notified (no PII)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "REPLACE_WITH_01_CENTRAL_ERROR_HANDLER_ID"
+  }
+}

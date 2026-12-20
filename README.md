@@ -1,11 +1,11 @@
 # n8n-automation-patterns
 
-How I run a self-hosted n8n instance with ~100 workflows without it becoming a liability: patterns, plus a small linter that catches the mistakes that leak secrets or fire side effects.
+How I run a self-hosted n8n instance with about 200 workflows without it becoming a liability: patterns, plus a small linter that catches the mistakes that leak secrets or fire side effects.
 
-The workflows themselves are private (they touch real customers). The patterns and the linter are not.
+Most workflows stay private because they touch real customers. Three of them, sanitized, are in **[real-workflows/](real-workflows)**, with a catalog of 17 more. The patterns and the linter are public.
 
 ```bash
-npm test                      # 8 tests
+npm test                      # 10 tests
 node src/cli.mjs your-workflow.json
 ```
 
