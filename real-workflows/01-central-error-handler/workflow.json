@@ -1,0 +1,151 @@
+{
+  "name": "Central error handler - incident log + throttled alert",
+  "nodes": [
+    {
+      "id": "e0",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "e1",
+      "name": "Build incident summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const e = $input.first().json;\nconst wf = e.workflow?.name || 'unknown';\nconst execId = e.execution?.id || e.executionId || '';\nconst base = $env.N8N_EDITOR_BASE_URL || 'https://n8n.example.com';\nconst execUrl = execId ? `${base}/workflow/${e.workflow?.id}/executions/${execId}` : '';\nconst node = e.execution?.lastNodeExecuted || e.lastNodeExecuted || e.node?.name || '?';\nlet msg = e.execution?.error?.message || e.message || 'unknown error';\nmsg = String(msg).replace(/\\s+/g, ' ').slice(0, 120);\nconst summary = `${wf} failed at node ${node}: ${msg}${execUrl ? ` - ${execUrl}` : ''}`;\nconst title = `Workflow failure - ${wf}`;\nconst today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });\nreturn [{ json: { title, summary, today, health: 'Problem' } }];"
+      }
+    },
+    {
+      "id": "e2",
+      "name": "Log incident (Notion)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.notion.com/v1/pages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Notion-Version",
+              "value": "2025-09-03"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ parent: { data_source_id: 'YOUR_NOTION_INCIDENTS_DATA_SOURCE_ID' }, properties: { Title: { title: [{ text: { content: $json.title } }] }, Type: { select: { name: 'Incident' } }, Date: { date: { start: $json.today } }, Health: { select: { name: 'Problem' } }, Summary: { rich_text: [{ text: { content: ($json.summary || '').slice(0, 2000) } }] } } }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Notion integration token"
+        }
+      }
+    },
+    {
+      "id": "e3",
+      "name": "Throttle 1/hour per workflow",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// One alert per workflow per hour. State lives in workflow static data (survives executions).\nconst s = $getWorkflowStaticData('global');\ns.last = s.last || {};\nconst e = $('Error Trigger').first().json;\nconst key = e.workflow?.id || e.workflow?.name || 'unknown';\nconst now = Date.now();\nif (s.last[key] && now - s.last[key] < 3600 * 1000) return [];\ns.last[key] = now;\nreturn $input.all();"
+      }
+    },
+    {
+      "id": "e4",
+      "name": "Email alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "sendTo": "alerts@example.com",
+        "subject": "={{ 'n8n: ' + $json.title }}",
+        "emailType": "text",
+        "message": "={{ $json.summary + '\\n\\nAlerts for the same workflow are capped at 1 per hour. Every failure is also logged in the Notion incident log.' }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_ME",
+          "name": "Gmail (alerts sender)"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Build incident summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build incident summary": {
+      "main": [
+        [
+          {
+            "node": "Log incident (Notion)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Throttle 1/hour per workflow",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Throttle 1/hour per workflow": {
+      "main": [
+        [
+          {
+            "node": "Email alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "America/Chicago"
+  }
+}

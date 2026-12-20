@@ -55,3 +55,16 @@ test('raw IP URL and pinData are flagged', () => {
   const r = rules(wf);
   assert.ok(r.includes('raw-ip-in-url') && r.includes('pin-data-present'));
 });
+
+test('a node name containing "token" does not make its literal parameters secret-shaped', () => {
+  const wf = clone(example);
+  wf.nodes[1].name = 'Webhook (header token)';
+  wf.nodes[1].parameters.path = 'a-long-webhook-path-change-me';
+  assert.ok(!rules(wf).includes('secret-shaped-parameter'));
+});
+
+test('a Respond to Webhook node is not treated as a webhook trigger', () => {
+  const wf = clone(example);
+  wf.nodes.push({ name: 'Respond', type: 'n8n-nodes-base.respondToWebhook', parameters: { respondWith: 'json' }, position: [0, 0] });
+  assert.ok(!rules(wf).includes('unauthenticated-webhook'));
+});
