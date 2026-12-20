@@ -2,6 +2,8 @@
 
 **An AI agent can prepare WhatsApp messages but can never send free text.** It can only point at a draft that a human already reviewed. Then 10+ database checks decide whether the message actually goes out.
 
+![overview](poster.png)
+
 > Status: **in production since Nov 2026.** 23 nodes, Postgres + two WhatsApp providers. Failures go to [01 · Central error handler](../01-central-error-handler).
 
 ## Problem

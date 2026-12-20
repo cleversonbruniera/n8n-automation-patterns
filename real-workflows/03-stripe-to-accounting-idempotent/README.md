@@ -2,6 +2,8 @@
 
 **When a Stripe invoice is paid, the payment is recorded in the accounting system exactly once,** even when Stripe retries the webhook. The account manager then gets a private note on the customer's support conversation.
 
+![overview](poster.png)
+
 > Status: **built and staged, not live yet.** 32 nodes. It hasn't processed real payments; read it as a design sample, not a production track record. Failures go to [01 · Central error handler](../01-central-error-handler).
 
 ## Problem

@@ -2,6 +2,8 @@
 
 **One error workflow for the whole instance:** every failure becomes a logged incident, and the on-call person gets one alert per workflow per hour, not a flood.
 
+![overview](poster.png)
+
 > Status: **in production since Oct 2026**, wired as the `errorWorkflow` of the other production workflows (including [02](../02-whatsapp-approved-send)).
 
 ## Problem
